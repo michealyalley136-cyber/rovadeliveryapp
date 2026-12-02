@@ -47,7 +47,17 @@ enum TripStatus {
 
 enum BookingRequestStatus {
   REQUESTED
+  SEARCHING
+  OFFERED
+  ACCEPTED
+  ARRIVED
+  IN_PROGRESS
+  COMPLETED
   CANCELLED
+  EXPIRED
+  NO_DRIVERS_AVAILABLE
+  INTERRUPTED
+  EMERGENCY
 }
 
 enum AccountSecurityTokenPurpose {
@@ -615,6 +625,9 @@ model BookingRequest {
   requestFingerprint    String
   cancellationReason    String?
   cancelledAt           DateTime?
+  stateVersion          Int                        @default(0)
+  searchStartedAt       DateTime?
+  searchExpiresAt       DateTime?
   createdAt             DateTime                   @default(now())
   updatedAt             DateTime                   @updatedAt
   customer              User                       @relation(fields: [customerId], references: [id])
@@ -623,6 +636,7 @@ model BookingRequest {
   @@unique([customerId, idempotencyKey])
   @@index([customerId, createdAt, id])
   @@index([status, createdAt])
+  @@index([status, searchExpiresAt])
 }
 
 model BookingRequestStatusHistory {

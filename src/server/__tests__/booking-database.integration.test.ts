@@ -95,6 +95,7 @@ async function requestCreate(body: Record<string, unknown>) {
     method: "POST",
     headers: {
       "content-type": "application/json",
+      origin: "http://localhost",
       "x-real-ip": "127.0.0.1",
     },
     body: JSON.stringify(body),
@@ -365,6 +366,7 @@ describeDatabase("isolated PostgreSQL booking integration", () => {
     const cancellation = await cancelBooking(
       new Request(`http://localhost/api/v1/bookings/${bookingAId}/cancel`, {
         method: "POST",
+        headers: { "content-type": "application/json", origin: "http://localhost" },
         body: "{}",
       }),
       { params: Promise.resolve({ bookingId: bookingAId }) },
@@ -404,12 +406,78 @@ describeDatabase("isolated PostgreSQL booking integration", () => {
     expect(secondIds.every((id) => id !== bookingBId)).toBe(true);
   });
 
+  it("supports the additive lifecycle schema, state-version default and search-time constraints", async () => {
+    const original = await database!.bookingRequest.findUniqueOrThrow({
+      where: { id: bookingAId },
+      select: { status: true, stateVersion: true, searchStartedAt: true, searchExpiresAt: true },
+    });
+    expect(original).toMatchObject({ status: "REQUESTED", stateVersion: 0, searchStartedAt: null, searchExpiresAt: null });
+
+    const lifecycleStatuses = [
+      "SEARCHING", "OFFERED", "ACCEPTED", "ARRIVED", "IN_PROGRESS",
+      "COMPLETED", "EXPIRED", "NO_DRIVERS_AVAILABLE", "INTERRUPTED", "EMERGENCY",
+    ] as const;
+    for (const status of lifecycleStatuses) {
+      await database!.$executeRawUnsafe(
+        `UPDATE "BookingRequest"
+         SET "status" = $1::"BookingRequestStatus",
+             "cancelledAt" = NULL,
+             "cancellationReason" = NULL
+         WHERE "id" = $2`,
+        status,
+        bookingAId,
+      );
+      const persisted = await database!.bookingRequest.findUniqueOrThrow({
+        where: { id: bookingAId },
+        select: { status: true },
+      });
+      expect(persisted.status).toBe(status);
+    }
+
+    await database!.$executeRawUnsafe(
+      `UPDATE "BookingRequest"
+       SET "status" = 'REQUESTED'::"BookingRequestStatus",
+           "searchStartedAt" = $1,
+           "searchExpiresAt" = $2,
+           "cancelledAt" = NULL,
+           "cancellationReason" = NULL
+       WHERE "id" = $3`,
+      new Date("2026-12-02T18:00:00.000Z"),
+      new Date("2026-12-02T18:05:00.000Z"),
+      bookingAId,
+    );
+
+    await expect(database!.$executeRawUnsafe(
+      `UPDATE "BookingRequest"
+       SET "searchStartedAt" = $1,
+           "searchExpiresAt" = $2
+       WHERE "id" = $3`,
+      new Date("2026-12-02T18:05:00.000Z"),
+      new Date("2026-12-02T18:00:00.000Z"),
+      bookingAId,
+    )).rejects.toSatisfy((error: unknown) =>
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2010" &&
+      JSON.stringify(error.meta).includes("23514"));
+
+    await database!.$executeRawUnsafe(
+      `UPDATE "BookingRequest"
+       SET "status" = 'REQUESTED'::"BookingRequestStatus",
+           "searchStartedAt" = NULL,
+           "searchExpiresAt" = NULL,
+           "cancelledAt" = NULL,
+           "cancellationReason" = NULL
+       WHERE "id" = $1`,
+      bookingAId,
+    );
+  });
+
   it("allows exactly one concurrent cancellation and persists one cancellation history entry", async () => {
     await signInCustomer(customerAId);
     const request = () => cancelBooking(
       new Request(`http://localhost/api/v1/bookings/${bookingAId}/cancel`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", origin: "http://localhost" },
         body: JSON.stringify({ reason: "Customer changed plans." }),
       }),
       { params: Promise.resolve({ bookingId: bookingAId }) },

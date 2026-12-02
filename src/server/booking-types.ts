@@ -1,5 +1,17 @@
 export type BookingService = "RIDE" | "TAXI";
-export type BookingStatus = "REQUESTED" | "CANCELLED";
+export type BookingStatus =
+  | "REQUESTED"
+  | "SEARCHING"
+  | "OFFERED"
+  | "ACCEPTED"
+  | "ARRIVED"
+  | "IN_PROGRESS"
+  | "COMPLETED"
+  | "CANCELLED"
+  | "EXPIRED"
+  | "NO_DRIVERS_AVAILABLE"
+  | "INTERRUPTED"
+  | "EMERGENCY";
 
 export type BookingInput = {
   service: BookingService;
