@@ -5,7 +5,9 @@ import {
   GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
   calculateCommission,
   calculateGhanaWeek,
+  calculateGhanaSettlementCutoff,
   calculatePayoutEligibility,
+  calculateFoodAllocation,
   calculateRefundAndDispute,
   calculateServiceCommission,
   isWednesdayPayoutDay,
@@ -105,6 +107,37 @@ describe("verified financial earning sources", () => {
 });
 
 describe("Ghana weekly payout eligibility", () => {
+  it("excludes the new Monday-to-cutoff period at Wednesday settlement", () => {
+    const cutoff = calculateGhanaSettlementCutoff(new Date("2026-12-09T12:00:00.000Z"));
+    expect(cutoff.cutoff.toISOString()).toBe("2026-12-06T23:59:59.999Z");
+
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      settlementCutoffAt: cutoff.cutoff.toISOString(),
+      accountClosed: false,
+      earnings: [
+        earning({ earningReference: "previous", amountPesewas: 12_000, clearedAt: "2026-12-05T12:00:00.000Z" }),
+        earning({ earningReference: "new-period", amountPesewas: 20_000, clearedAt: "2026-12-09T10:00:00.000Z" }),
+      ],
+    });
+    expect(result.availablePesewas).toBe(12_000);
+    expect(result.eligiblePesewas).toBe(12_000);
+  });
+
+  it("includes prior unpaid periods at the Wednesday cutoff", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      settlementCutoffAt: "2026-12-06T23:59:59.999Z",
+      accountClosed: false,
+      earnings: [
+        earning({ earningReference: "two-weeks", amountPesewas: 4_000, clearedAt: "2026-11-25T10:00:00.000Z" }),
+        earning({ earningReference: "last-week", amountPesewas: 7_000, clearedAt: "2026-12-03T10:00:00.000Z" }),
+      ],
+    });
+    expect(result.availablePesewas).toBe(11_000);
+    expect(result.eligiblePesewas).toBe(11_000);
+  });
+
   it("uses Ghana UTC week boundaries and Wednesday", () => {
     const week = calculateGhanaWeek(new Date("2026-12-09T12:00:00.000Z"));
     expect(week.mondayStart.toISOString()).toBe("2026-12-07T00:00:00.000Z");
@@ -147,19 +180,63 @@ describe("Ghana weekly payout eligibility", () => {
       accountClosed: false,
       earnings: [
         earning({ earningReference: "week-1", amountPesewas: 6_400, clearedAt: "2026-11-30T10:00:00.000Z" }),
-        earning({ earningReference: "week-2", amountPesewas: 5_200, clearedAt: "2026-12-07T10:00:00.000Z" }),
+        earning({ earningReference: "week-2", amountPesewas: 5_200, clearedAt: "2026-12-03T10:00:00.000Z" }),
       ],
     });
     expect(result.availablePesewas).toBe(11_600);
     expect(result.eligiblePesewas).toBe(11_600);
   });
 
+  it("calculates 30-day age only from the oldest unpaid outstanding earning", () => {
+    const now = new Date("2026-12-09T12:00:00.000Z");
+    const cutoff = "2026-12-06T23:59:59.999Z";
+    const result = calculatePayoutEligibility({
+      now,
+      settlementCutoffAt: cutoff,
+      accountClosed: false,
+      earnings: [
+        earning({ earningReference: "old-settled", amountPesewas: 10_000, settledPesewas: 10_000, clearedAt: "2026-10-01T10:00:00.000Z" }),
+        earning({ earningReference: "remaining-old", amountPesewas: 10_000, settledPesewas: 6_500, clearedAt: "2026-11-06T23:59:59.999Z" }),
+      ],
+    });
+    expect(result.availablePesewas).toBe(3_500);
+    expect(result.reason).toBe("SMALL_BALANCE_30_DAY");
+  });
+
+  it("does not let fully settled older earnings trigger the 30-day safeguard", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      settlementCutoffAt: "2026-12-06T23:59:59.999Z",
+      accountClosed: false,
+      earnings: [
+        earning({ earningReference: "old-settled", amountPesewas: 10_000, settledPesewas: 10_000, clearedAt: "2026-10-01T10:00:00.000Z" }),
+        earning({ earningReference: "new-unpaid", amountPesewas: 2_000, settledPesewas: 0, clearedAt: "2026-12-05T10:00:00.000Z" }),
+      ],
+    });
+    expect(result.availablePesewas).toBe(2_000);
+    expect(result.reason).toBe("BELOW_THRESHOLD");
+  });
+
+  it("handles partial payout and adjustments against the remaining unpaid earning", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      settlementCutoffAt: "2026-12-06T23:59:59.999Z",
+      accountClosed: false,
+      earnings: [
+        earning({ earningReference: "part-paid", amountPesewas: 10_000, settledPesewas: 4_000, adjustmentPesewas: 500, clearedAt: "2026-11-06T23:59:59.999Z" }),
+      ],
+    });
+    expect(result.availablePesewas).toBe(5_500);
+    expect(result.reason).toBe("SMALL_BALANCE_30_DAY");
+  });
+
   it("pays an eligible small balance on the 30th calendar day on Wednesday", () => {
     const now = new Date("2026-12-09T12:00:00.000Z");
     const result = calculatePayoutEligibility({
       now,
+      settlementCutoffAt: "2026-12-06T23:59:59.999Z",
       accountClosed: false,
-      earnings: [earning({ amountPesewas: 3_500, clearedAt: "2026-11-09T12:00:00.000Z" })],
+      earnings: [earning({ amountPesewas: 3_500, clearedAt: "2026-11-06T23:59:59.999Z" })],
     });
     expect(result.reason).toBe("SMALL_BALANCE_30_DAY");
     expect(result.eligiblePesewas).toBe(3_500);
@@ -217,6 +294,44 @@ describe("financial feature gates", () => {
     vi.stubEnv("PAYOUTS_ENABLED", "true");
     expect(isPaymentsEnabled()).toBe(true);
     expect(isPayoutsEnabled()).toBe(true);
+  });
+});
+
+describe("multi-party food allocation", () => {
+  it("allocates restaurant, delivery partner, ROVA commission and fee exactly", () => {
+    expect(calculateFoodAllocation({
+      grossPesewas: 20_000,
+      restaurantPesewas: 12_500,
+      deliveryPartnerPesewas: 4_000,
+      rovaCommissionPesewas: 2_500,
+      rovaProcessingFeePesewas: 1_000,
+    })).toEqual({
+      grossPesewas: 20_000,
+      restaurantPesewas: 12_500,
+      deliveryPartnerPesewas: 4_000,
+      rovaCommissionPesewas: 2_500,
+      rovaProcessingFeePesewas: 1_000,
+      currency: "GHS",
+    });
+  });
+
+  it("does not assume a delivery partner receives the remaining post-commission amount", () => {
+    expect(() => calculateFoodAllocation({
+      grossPesewas: 20_000,
+      restaurantPesewas: 10_000,
+      deliveryPartnerPesewas: 5_000,
+      rovaCommissionPesewas: 3_000,
+      rovaProcessingFeePesewas: 500,
+    })).toThrow("reconcile exactly");
+  });
+
+  it("rejects allocations that do not sum exactly to gross", () => {
+    expect(() => calculateFoodAllocation({
+      grossPesewas: 10_000,
+      restaurantPesewas: 6_000,
+      deliveryPartnerPesewas: 3_000,
+      rovaCommissionPesewas: 500,
+    })).toThrow("reconcile exactly");
   });
 });
 

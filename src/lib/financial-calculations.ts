@@ -13,13 +13,18 @@ export type EarningReference = {
   earningReference: string;
   amountPesewas: number;
   status: EarningStatus;
+  earnedAt?: string | null;
   clearedAt: string | null;
+  settledPesewas?: number;
+  adjustmentPesewas?: number;
+  heldPesewas?: number;
   source: FinancialSource;
   verified: boolean;
 };
 
 export type PayoutEligibilityInput = {
   now: Date;
+  settlementCutoffAt?: string;
   accountClosed: boolean;
   earnings: ReadonlyArray<EarningReference>;
   paidOutPesewas?: number;
@@ -151,14 +156,24 @@ export function isWednesdayPayoutDay(now: Date) {
   return now.getUTCDay() === 3;
 }
 
+export function calculateGhanaSettlementCutoff(now: Date) {
+  const week = calculateGhanaWeek(now);
+  const previousSunday = new Date(week.mondayStart.getTime() - 1);
+  return { cutoff: previousSunday, currentPeriodStart: week.mondayStart };
+}
+
 export function calculatePayoutEligibility(input: PayoutEligibilityInput): PayoutEligibility {
   rejectDuplicateEarningReferences(input.earnings);
-  const paidOut = requireSafePesewas(input.paidOutPesewas ?? 0, "Paid-out amount");
-  const adjustments = requireSafePesewas(input.adjustmentsPesewas ?? 0, "Adjustment amount");
-  const held = requireSafePesewas(input.heldPesewas ?? 0, "Held amount");
+  const globalPaidOut = requireSafePesewas(input.paidOutPesewas ?? 0, "Paid-out amount");
+  const globalAdjustments = requireSafePesewas(input.adjustmentsPesewas ?? 0, "Adjustment amount");
+  const globalHeld = requireSafePesewas(input.heldPesewas ?? 0, "Held amount");
 
-  let cleared = 0;
-  let oldestCleared: Date | null = null;
+  const cutoff = input.settlementCutoffAt
+    ? new Date(input.settlementCutoffAt)
+    : calculateGhanaSettlementCutoff(input.now).cutoff;
+  if (!Number.isFinite(cutoff.getTime())) throw new Error("Settlement cutoff timestamp is invalid.");
+
+  const outstanding: Array<{ amount: number; clearedAt: Date }> = [];
 
   for (const earning of input.earnings) {
     if (earning.status !== "CLEARED") continue;
@@ -167,16 +182,53 @@ export function calculatePayoutEligibility(input: PayoutEligibilityInput): Payou
     }
     if (!earning.clearedAt) throw new Error("Cleared earnings require a cleared timestamp.");
 
+    const earnedAt = earning.earnedAt ? new Date(earning.earnedAt) : new Date(earning.clearedAt);
+    if (!Number.isFinite(earnedAt.getTime())) throw new Error("Earning timestamp is invalid.");
+
+    if (!input.accountClosed && earnedAt.getTime() > cutoff.getTime()) continue;
+
     const amount = requireSafePesewas(earning.amountPesewas, "Cleared earning");
-    cleared = requireSafeAdd(cleared, amount, "Available cleared earnings");
-    const clearedAt = new Date(earning.clearedAt);
-    if (!Number.isFinite(clearedAt.getTime())) throw new Error("Cleared earning timestamp is invalid.");
-    if (!oldestCleared || clearedAt < oldestCleared) oldestCleared = clearedAt;
+    const settled = requireSafePesewas(earning.settledPesewas ?? 0, "Settled earning amount");
+    const adjustment = requireSafePesewas(earning.adjustmentPesewas ?? 0, "Earning adjustment");
+    const held = requireSafePesewas(earning.heldPesewas ?? 0, "Earning hold");
+    const deductions = requireSafeAdd(settled, requireSafeAdd(adjustment, held, "Per-earning deductions"), "Per-earning settlement deductions");
+    const remaining = requireSafeSubtract(amount, deductions, "Outstanding earning");
+
+    if (remaining > 0) {
+      const clearedAt = new Date(earning.clearedAt);
+      if (!Number.isFinite(clearedAt.getTime())) throw new Error("Cleared earning timestamp is invalid.");
+      outstanding.push({ amount: remaining, clearedAt });
+    }
   }
 
-  const deductions = requireSafeAdd(paidOut, adjustments, "Payout deductions");
-  const beforeHolds = requireSafeSubtract(cleared, deductions, "Available earnings");
-  const available = requireSafeSubtract(beforeHolds, held, "Available earnings after holds");
+  outstanding.sort((left, right) => left.clearedAt.getTime() - right.clearedAt.getTime());
+
+  const remainingPaidOut = globalPaidOut;
+  const remainingGlobalAdjustments = globalAdjustments;
+  const remainingGlobalHeld = globalHeld;
+
+  function applyGlobalDeduction(deduction: number) {
+    let remaining = deduction;
+    for (const item of outstanding) {
+      if (remaining === 0) break;
+      const applied = Math.min(item.amount, remaining);
+      item.amount -= applied;
+      remaining -= applied;
+    }
+    return remaining;
+  }
+
+  if (applyGlobalDeduction(remainingPaidOut) !== 0) throw new Error("Available earnings cannot create a negative balance.");
+  if (applyGlobalDeduction(remainingGlobalAdjustments) !== 0) throw new Error("Available earnings cannot create a negative balance.");
+  if (applyGlobalDeduction(remainingGlobalHeld) !== 0) throw new Error("Available earnings cannot create a negative balance.");
+
+  let available = 0;
+  let oldestCleared: Date | null = null;
+  for (const item of outstanding) {
+    if (item.amount <= 0) continue;
+    available = requireSafeAdd(available, item.amount, "Available cleared earnings");
+    if (!oldestCleared || item.clearedAt < oldestCleared) oldestCleared = item.clearedAt;
+  }
 
   if (input.accountClosed) {
     return {
@@ -200,7 +252,7 @@ export function calculatePayoutEligibility(input: PayoutEligibilityInput): Payou
     };
   }
 
-  if (oldestCleared && available > 0 && input.now.getTime() - oldestCleared.getTime() >= SMALL_BALANCE_30_DAY_MS) {
+  if (oldestCleared && available > 0 && cutoff.getTime() - oldestCleared.getTime() >= SMALL_BALANCE_30_DAY_MS) {
     if (isWednesdayPayoutDay(input.now)) {
       return {
         availablePesewas: available,
@@ -231,6 +283,45 @@ export function calculatePayoutEligibility(input: PayoutEligibilityInput): Payou
     minimumThresholdPesewas: GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
     accountClosed: false,
     reason: "BELOW_THRESHOLD",
+  };
+}
+
+export type FoodAllocationInput = {
+  grossPesewas: number;
+  restaurantPesewas: number;
+  deliveryPartnerPesewas: number;
+  rovaCommissionPesewas: number;
+  rovaProcessingFeePesewas?: number;
+};
+
+export type FoodAllocation = {
+  grossPesewas: number;
+  restaurantPesewas: number;
+  deliveryPartnerPesewas: number;
+  rovaCommissionPesewas: number;
+  rovaProcessingFeePesewas: number;
+  currency: typeof GHANA_CURRENCY;
+};
+
+export function calculateFoodAllocation(input: FoodAllocationInput): FoodAllocation {
+  const gross = requireSafePesewas(input.grossPesewas, "Gross food collection");
+  const restaurant = requireSafePesewas(input.restaurantPesewas, "Restaurant allocation");
+  const deliveryPartner = requireSafePesewas(input.deliveryPartnerPesewas, "Delivery partner allocation");
+  const rovaCommission = requireSafePesewas(input.rovaCommissionPesewas, "ROVA commission allocation");
+  const processingFee = requireSafePesewas(input.rovaProcessingFeePesewas ?? 0, "ROVA processing fee");
+  const allocated = requireSafeAdd(
+    requireSafeAdd(restaurant, deliveryPartner, "Food party allocation"),
+    requireSafeAdd(rovaCommission, processingFee, "ROVA food allocation"),
+    "Food total allocation",
+  );
+  if (allocated !== gross) throw new Error("Food allocations must reconcile exactly with the gross collection.");
+  return {
+    grossPesewas: gross,
+    restaurantPesewas: restaurant,
+    deliveryPartnerPesewas: deliveryPartner,
+    rovaCommissionPesewas: rovaCommission,
+    rovaProcessingFeePesewas: processingFee,
+    currency: GHANA_CURRENCY,
   };
 }
 
