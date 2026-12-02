@@ -10,9 +10,9 @@ describe("customer dashboard", () => {
     expect(greeting(18)).toBe("Good evening");
   });
 
-  it("offers only ride and taxi as demo bookings", () => {
+  it("offers ride, taxi and food as demo experiences", () => {
     expect(customerServices).toHaveLength(6);
-    expect(customerServices.filter((service) => service.demo).map((service) => service.id)).toEqual(["RIDE", "TAXI"]);
+    expect(customerServices.filter((service) => service.demo).map((service) => service.id)).toEqual(["RIDE", "TAXI", "FOOD"]);
     expect(new Set(customerServices.map((service) => service.image)).size).toBe(6);
   });
 });

@@ -292,7 +292,7 @@ export function CustomerDashboard({
             <button onClick={() => setSection("Activity")}>View booking →</button>
           </section>}
           <div className="customer-section-heading customer-explore-heading"><div><span className="customer-kicker">EXPLORE ROVA</span><h2>What can we help you with?</h2></div></div>
-          <div className="customer-services">{customerServices.map((service) => <button type="button" className={`customer-service ${service.color}`} key={service.id} onClick={() => service.id === "RIDE" || service.id === "TAXI" ? openBooking(service.id) : setMessage(`${service.title} is coming soon and is not available for bookings.`)}>
+          <div className="customer-services">{customerServices.map((service) => <button type="button" className={`customer-service ${service.color}`} key={service.id} onClick={() => service.id === "RIDE" || service.id === "TAXI" ? openBooking(service.id) : service.id === "FOOD" ? router.push("/food") : setMessage(`${service.title} is coming soon and is not available for bookings.`)}>
             <div className="customer-service-image"><Image src={service.image} alt="" width={376} height={270} sizes="(max-width: 700px) 50vw, (max-width: 1100px) 33vw, 360px" /></div>
             <div className="customer-service-copy"><span className="customer-service-status">{service.demo ? "DEMO" : "COMING SOON"}</span><h3>{service.title}</h3><p>{service.description}</p></div>
           </button>)}</div>
