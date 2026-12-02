@@ -1,0 +1,246 @@
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("server-only", () => ({}));
+import {
+  GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
+  calculateCommission,
+  calculateGhanaWeek,
+  calculatePayoutEligibility,
+  calculateRefundAndDispute,
+  calculateServiceCommission,
+  isWednesdayPayoutDay,
+  rejectDuplicateEarningReferences,
+  verifyRealEarningSource,
+  requireSafeAdd,
+  requireSafeSubtract,
+  type EarningReference,
+} from "../../lib/financial-calculations";
+import { isPaymentsEnabled, isPayoutsEnabled } from "../feature-flags";
+
+function earning(overrides: Partial<EarningReference> = {}): EarningReference {
+  return {
+    earningReference: "earning-1",
+    amountPesewas: 10_000,
+    status: "CLEARED",
+    clearedAt: "2026-12-02T10:00:00.000Z",
+    source: "PERSISTENT_BOOKING_TRIP",
+    verified: true,
+    ...overrides,
+  };
+}
+
+describe("financial commission calculations", () => {
+  it("calculates exact service splits and sums back to the gross", () => {
+    const ride = calculateCommission(2_500, 1_500);
+    expect(ride).toEqual({
+      grossPesewas: 2_500,
+      commissionBasisPoints: 1_500,
+      commissionPesewas: 375,
+      driverEarningPesewas: 2_125,
+      currency: "GHS",
+    });
+    expect(ride.commissionPesewas + ride.driverEarningPesewas).toBe(ride.grossPesewas);
+  });
+
+  it("uses deterministic nearest-basis-point rounding", () => {
+    expect(calculateCommission(201, 500).commissionPesewas).toBe(10);
+    expect(calculateCommission(199, 500).commissionPesewas).toBe(10);
+  });
+
+  it("supports configurable ROVA service rates", () => {
+    const result = calculateServiceCommission("FOOD", 5_001, {
+      RIDE: 1_000,
+      TAXI: 1_200,
+      FOOD: 2_000,
+      DELIVERY: 1_500,
+    });
+    expect(result.commissionPesewas).toBe(1_000);
+    expect(result.driverEarningPesewas).toBe(4_001);
+    expect(() => calculateServiceCommission("RIDE", 5_001, {})).toThrow("No commission rate");
+  });
+
+  it("rejects invalid, overflow-risk and negative values", () => {
+    expect(() => calculateCommission(-1, 1_500)).toThrow("safe non-negative");
+    expect(() => calculateCommission(100, -1)).toThrow("between 0 and 10000");
+    expect(() => calculateCommission(100, 10_001)).toThrow("between 0 and 10000");
+    expect(() => requireSafeAdd(Number.MAX_SAFE_INTEGER, 1)).toThrow("range");
+    expect(() => requireSafeSubtract(100, 101)).toThrow("negative balance");
+  });
+});
+
+describe("verified financial earning sources", () => {
+  it("accepts verified persistent booking trip earnings", () => {
+    expect(() => verifyRealEarningSource(earning())).not.toThrow();
+  });
+
+  it("rejects Trip Connect simulation, manual test and unverified earnings", () => {
+    expect(() => verifyRealEarningSource(earning({ source: "TRIP_CONNECT_SIMULATION" })))
+      .toThrow("simulation rides cannot create real payable earnings");
+    expect(() => verifyRealEarningSource(earning({ source: "MANUAL_TEST" })))
+      .toThrow("Manual test earnings");
+    expect(() => verifyRealEarningSource(earning({ verified: false })))
+      .toThrow("verified persistent");
+  });
+
+  it("rejects duplicate earning references", () => {
+    expect(() => rejectDuplicateEarningReferences([earning(), earning()]))
+      .toThrow("Duplicate earning reference");
+  });
+
+  it("rejects pending, held and disputed amounts from available cleared earnings", () => {
+    const now = new Date("2026-12-09T12:00:00.000Z");
+    const result = calculatePayoutEligibility({
+      now,
+      accountClosed: false,
+      earnings: [
+        earning({ earningReference: "cleared", amountPesewas: 12_000, status: "CLEARED" }),
+        earning({ earningReference: "pending", amountPesewas: 50_000, status: "PENDING", clearedAt: null }),
+        earning({ earningReference: "held", amountPesewas: 20_000, status: "HELD", clearedAt: null }),
+        earning({ earningReference: "disputed", amountPesewas: 30_000, status: "DISPUTED", clearedAt: null }),
+      ],
+    });
+    expect(result.availablePesewas).toBe(12_000);
+    expect(result.eligiblePesewas).toBe(12_000);
+  });
+});
+
+describe("Ghana weekly payout eligibility", () => {
+  it("uses Ghana UTC week boundaries and Wednesday", () => {
+    const week = calculateGhanaWeek(new Date("2026-12-09T12:00:00.000Z"));
+    expect(week.mondayStart.toISOString()).toBe("2026-12-07T00:00:00.000Z");
+    expect(week.sundayCutoff.toISOString()).toBe("2026-12-13T23:59:59.999Z");
+    expect(week.nextWednesday.toISOString()).toBe("2026-12-16T00:00:00.000Z");
+    expect(isWednesdayPayoutDay(new Date("2026-12-09T12:00:00.000Z"))).toBe(true);
+  });
+
+  it("requires GH₵100 and pays the full cleared balance", () => {
+    const exact = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      accountClosed: false,
+      earnings: [earning({ amountPesewas: GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS })],
+    });
+    expect(exact.reason).toBe("WEDNESDAY_THRESHOLD");
+    expect(exact.eligiblePesewas).toBe(10_000);
+
+    const full = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      accountClosed: false,
+      earnings: [earning({ earningReference: "a", amountPesewas: 7_500 }), earning({ earningReference: "b", amountPesewas: 9_500 })],
+    });
+    expect(full.eligiblePesewas).toBe(17_000);
+  });
+
+  it("automatically carries below-threshold balances forward", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      accountClosed: false,
+      earnings: [earning({ amountPesewas: 6_400 })],
+    });
+    expect(result.reason).toBe("BELOW_THRESHOLD");
+    expect(result.eligiblePesewas).toBe(0);
+    expect(result.carriedForwardPesewas).toBe(6_400);
+  });
+
+  it("combines balances across multiple weeks", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      accountClosed: false,
+      earnings: [
+        earning({ earningReference: "week-1", amountPesewas: 6_400, clearedAt: "2026-11-30T10:00:00.000Z" }),
+        earning({ earningReference: "week-2", amountPesewas: 5_200, clearedAt: "2026-12-07T10:00:00.000Z" }),
+      ],
+    });
+    expect(result.availablePesewas).toBe(11_600);
+    expect(result.eligiblePesewas).toBe(11_600);
+  });
+
+  it("pays an eligible small balance on the 30th calendar day on Wednesday", () => {
+    const now = new Date("2026-12-09T12:00:00.000Z");
+    const result = calculatePayoutEligibility({
+      now,
+      accountClosed: false,
+      earnings: [earning({ amountPesewas: 3_500, clearedAt: "2026-11-09T12:00:00.000Z" })],
+    });
+    expect(result.reason).toBe("SMALL_BALANCE_30_DAY");
+    expect(result.eligiblePesewas).toBe(3_500);
+  });
+
+  it("keeps a small balance carried on a non-Wednesday", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-08T12:00:00.000Z"),
+      accountClosed: false,
+      earnings: [earning({ amountPesewas: 3_500, clearedAt: "2026-11-08T12:00:00.000Z" })],
+    });
+    expect(result.reason).toBe("NOT_PAYOUT_DAY");
+    expect(result.eligiblePesewas).toBe(0);
+  });
+
+  it("waives the threshold and pays the full balance on account closure", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-08T12:00:00.000Z"),
+      accountClosed: true,
+      earnings: [earning({ amountPesewas: 3_500 })],
+    });
+    expect(result.reason).toBe("ACCOUNT_CLOSED");
+    expect(result.eligiblePesewas).toBe(3_500);
+  });
+
+  it("subtracts paid payouts and approved adjustments and rejects negative balances", () => {
+    const result = calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      accountClosed: false,
+      earnings: [earning({ amountPesewas: 12_000 })],
+      paidOutPesewas: 2_000,
+      adjustmentsPesewas: 500,
+      heldPesewas: 1_000,
+    });
+    expect(result.availablePesewas).toBe(8_500);
+    expect(result.eligiblePesewas).toBe(0);
+
+    expect(() => calculatePayoutEligibility({
+      now: new Date("2026-12-09T12:00:00.000Z"),
+      accountClosed: false,
+      earnings: [earning({ amountPesewas: 100 })],
+      paidOutPesewas: 200,
+    })).toThrow("negative balance");
+  });
+});
+
+describe("financial feature gates", () => {
+  it("keeps payment and payout processing disabled unless explicitly enabled", () => {
+    vi.stubEnv("PAYMENTS_ENABLED", "false");
+    vi.stubEnv("PAYOUTS_ENABLED", "false");
+    expect(isPaymentsEnabled()).toBe(false);
+    expect(isPayoutsEnabled()).toBe(false);
+
+    vi.stubEnv("PAYMENTS_ENABLED", "true");
+    vi.stubEnv("PAYOUTS_ENABLED", "true");
+    expect(isPaymentsEnabled()).toBe(true);
+    expect(isPayoutsEnabled()).toBe(true);
+  });
+});
+
+describe("refund and dispute arithmetic", () => {
+  it("reconciles refund and hold amounts exactly", () => {
+    expect(calculateRefundAndDispute({
+      grossPesewas: 10_000,
+      refundPesewas: 2_500,
+      disputedHoldPesewas: 1_000,
+    })).toEqual({
+      grossPesewas: 10_000,
+      refundPesewas: 2_500,
+      disputedHoldPesewas: 1_000,
+      refundedNetPesewas: 7_500,
+      postHoldAvailablePesewas: 6_500,
+    });
+  });
+
+  it("rejects refund or hold above gross and negative values", () => {
+    expect(() => calculateRefundAndDispute({ grossPesewas: 100, refundPesewas: 101, disputedHoldPesewas: 0 }))
+      .toThrow("Refund cannot exceed");
+    expect(() => calculateRefundAndDispute({ grossPesewas: 100, refundPesewas: 0, disputedHoldPesewas: 101 }))
+      .toThrow("Dispute hold cannot exceed");
+    expect(() => calculateRefundAndDispute({ grossPesewas: -1, refundPesewas: 0, disputedHoldPesewas: 0 }))
+      .toThrow("safe non-negative");
+  });
+});

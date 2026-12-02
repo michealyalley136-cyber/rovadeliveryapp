@@ -13,10 +13,20 @@ export const featureFlags = {
   customerRidesEnabled: process.env.CUSTOMER_RIDES_ENABLED === "true",
   foodOrderingEnabled: process.env.FOOD_ORDERING_ENABLED === "true",
   liveDispatchEnabled: process.env.LIVE_DISPATCH_ENABLED === "true",
+  paymentsEnabled: process.env.PAYMENTS_ENABLED === "true",
+  payoutsEnabled: process.env.PAYOUTS_ENABLED === "true",
 };
 
 export function isCustomerRidesEnabled() {
   return process.env.CUSTOMER_RIDES_ENABLED === "true";
+}
+
+export function isPaymentsEnabled() {
+  return process.env.PAYMENTS_ENABLED === "true";
+}
+
+export function isPayoutsEnabled() {
+  return process.env.PAYOUTS_ENABLED === "true";
 }
 
 export function isApplicationEnabled(type: string) {

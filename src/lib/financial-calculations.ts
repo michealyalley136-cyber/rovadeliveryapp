@@ -1,0 +1,259 @@
+export const GHANA_CURRENCY = "GHS" as const;
+export const GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS = 10_000;
+export const SMALL_BALANCE_30_DAY_MS = 30 * 86_400_000;
+export const GHANA_SETTLEMENT_TIMEZONE = "UTC";
+
+export type FinancialService = "RIDE" | "TAXI" | "FOOD" | "DELIVERY";
+export type EarningStatus = "PENDING" | "CLEARED" | "HELD" | "DISPUTED";
+export type FinancialSource = "PERSISTENT_BOOKING_TRIP" | "TRIP_CONNECT_SIMULATION" | "MANUAL_TEST";
+
+export type CommissionRatesBasisPoints = Partial<Record<FinancialService, number>>;
+
+export type EarningReference = {
+  earningReference: string;
+  amountPesewas: number;
+  status: EarningStatus;
+  clearedAt: string | null;
+  source: FinancialSource;
+  verified: boolean;
+};
+
+export type PayoutEligibilityInput = {
+  now: Date;
+  accountClosed: boolean;
+  earnings: ReadonlyArray<EarningReference>;
+  paidOutPesewas?: number;
+  adjustmentsPesewas?: number;
+  heldPesewas?: number;
+};
+
+export type PayoutEligibility = {
+  availablePesewas: number;
+  eligiblePesewas: number;
+  carriedForwardPesewas: number;
+  minimumThresholdPesewas: number;
+  accountClosed: boolean;
+  reason: "ACCOUNT_CLOSED" | "WEDNESDAY_THRESHOLD" | "SMALL_BALANCE_30_DAY" | "BELOW_THRESHOLD" | "NOT_PAYOUT_DAY";
+};
+
+export type CommissionBreakdown = {
+  grossPesewas: number;
+  commissionBasisPoints: number;
+  commissionPesewas: number;
+  driverEarningPesewas: number;
+  currency: typeof GHANA_CURRENCY;
+};
+
+export type GhanaWeek = {
+  mondayStart: Date;
+  sundayCutoff: Date;
+  nextWednesday: Date;
+};
+
+function requireSafePesewas(value: number, label: string) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${label} must be a safe non-negative integer in pesewas.`);
+  }
+  return value;
+}
+
+export function requireSafeAdd(leftPesewas: number, rightPesewas: number, label = "Amount") {
+  const left = requireSafePesewas(leftPesewas, `${label} left operand`);
+  const right = requireSafePesewas(rightPesewas, `${label} right operand`);
+  const result = left + right;
+  if (!Number.isSafeInteger(result)) throw new Error(`${label} exceeds the supported integer range.`);
+  return result;
+}
+
+export function requireSafeSubtract(leftPesewas: number, rightPesewas: number, label = "Amount") {
+  const left = requireSafePesewas(leftPesewas, `${label} left operand`);
+  const right = requireSafePesewas(rightPesewas, `${label} right operand`);
+  if (right > left) throw new Error(`${label} cannot create a negative balance.`);
+  return left - right;
+}
+
+export function calculateCommission(
+  grossPesewas: number,
+  commissionBasisPoints: number,
+): CommissionBreakdown {
+  const gross = requireSafePesewas(grossPesewas, "Gross fare");
+  if (!Number.isSafeInteger(commissionBasisPoints) || commissionBasisPoints < 0 || commissionBasisPoints > 10_000) {
+    throw new Error("Commission basis points must be an integer between 0 and 10000.");
+  }
+
+  const commission = Number(
+    (BigInt(gross) * BigInt(commissionBasisPoints) + 5_000n) / 10_000n,
+  );
+  if (!Number.isSafeInteger(commission)) throw new Error("Commission exceeds the supported integer range.");
+
+  return {
+    grossPesewas: gross,
+    commissionBasisPoints,
+    commissionPesewas: commission,
+    driverEarningPesewas: gross - commission,
+    currency: GHANA_CURRENCY,
+  };
+}
+
+export function calculateServiceCommission(
+  service: FinancialService,
+  grossPesewas: number,
+  ratesBasisPoints: CommissionRatesBasisPoints,
+) {
+  const rate = ratesBasisPoints[service];
+  if (rate === undefined) throw new Error(`No commission rate is configured for ${service}.`);
+  return calculateCommission(grossPesewas, rate);
+}
+
+export function verifyRealEarningSource(earning: EarningReference) {
+  if (earning.source === "TRIP_CONNECT_SIMULATION") {
+    throw new Error("Trip Connect simulation rides cannot create real payable earnings.");
+  }
+  if (earning.source === "MANUAL_TEST") {
+    throw new Error("Manual test earnings cannot create real payable earnings.");
+  }
+  if (!earning.verified) throw new Error("Financial earnings require a verified persistent booking/trip source.");
+  if (earning.status !== "CLEARED" || !earning.clearedAt) {
+    throw new Error("Financial earnings require a cleared transaction.");
+  }
+  requireSafePesewas(earning.amountPesewas, "Earning amount");
+  if (!earning.earningReference.trim()) throw new Error("Earning reference is required.");
+}
+
+export function rejectDuplicateEarningReferences(entries: ReadonlyArray<EarningReference>) {
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.earningReference.trim()) throw new Error("Earning reference is required.");
+    if (seen.has(entry.earningReference)) {
+      throw new Error(`Duplicate earning reference: ${entry.earningReference}`);
+    }
+    seen.add(entry.earningReference);
+  }
+  return entries;
+}
+
+export function calculateGhanaWeek(now: Date): GhanaWeek {
+  if (!Number.isFinite(now.getTime())) throw new Error("Payout date is invalid.");
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const day = now.getUTCDate();
+  const weekday = now.getUTCDay();
+  const dayStart = new Date(Date.UTC(year, month, day));
+  const mondayOffset = (weekday + 6) % 7;
+  const mondayStart = new Date(dayStart.getTime() - mondayOffset * 86_400_000);
+  const sundayCutoff = new Date(mondayStart.getTime() + 7 * 86_400_000 - 1);
+  const nextWednesday = new Date(mondayStart.getTime() + 9 * 86_400_000);
+  return { mondayStart, sundayCutoff, nextWednesday };
+}
+
+export function isWednesdayPayoutDay(now: Date) {
+  if (!Number.isFinite(now.getTime())) throw new Error("Payout date is invalid.");
+  return now.getUTCDay() === 3;
+}
+
+export function calculatePayoutEligibility(input: PayoutEligibilityInput): PayoutEligibility {
+  rejectDuplicateEarningReferences(input.earnings);
+  const paidOut = requireSafePesewas(input.paidOutPesewas ?? 0, "Paid-out amount");
+  const adjustments = requireSafePesewas(input.adjustmentsPesewas ?? 0, "Adjustment amount");
+  const held = requireSafePesewas(input.heldPesewas ?? 0, "Held amount");
+
+  let cleared = 0;
+  let oldestCleared: Date | null = null;
+
+  for (const earning of input.earnings) {
+    if (earning.status !== "CLEARED") continue;
+    if (earning.source === "TRIP_CONNECT_SIMULATION" || earning.source === "MANUAL_TEST" || !earning.verified) {
+      throw new Error("Only verified persistent cleared earnings are payable.");
+    }
+    if (!earning.clearedAt) throw new Error("Cleared earnings require a cleared timestamp.");
+
+    const amount = requireSafePesewas(earning.amountPesewas, "Cleared earning");
+    cleared = requireSafeAdd(cleared, amount, "Available cleared earnings");
+    const clearedAt = new Date(earning.clearedAt);
+    if (!Number.isFinite(clearedAt.getTime())) throw new Error("Cleared earning timestamp is invalid.");
+    if (!oldestCleared || clearedAt < oldestCleared) oldestCleared = clearedAt;
+  }
+
+  const deductions = requireSafeAdd(paidOut, adjustments, "Payout deductions");
+  const beforeHolds = requireSafeSubtract(cleared, deductions, "Available earnings");
+  const available = requireSafeSubtract(beforeHolds, held, "Available earnings after holds");
+
+  if (input.accountClosed) {
+    return {
+      availablePesewas: available,
+      eligiblePesewas: available,
+      carriedForwardPesewas: 0,
+      minimumThresholdPesewas: GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
+      accountClosed: true,
+      reason: "ACCOUNT_CLOSED",
+    };
+  }
+
+  if (available >= GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS && isWednesdayPayoutDay(input.now)) {
+    return {
+      availablePesewas: available,
+      eligiblePesewas: available,
+      carriedForwardPesewas: 0,
+      minimumThresholdPesewas: GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
+      accountClosed: false,
+      reason: "WEDNESDAY_THRESHOLD",
+    };
+  }
+
+  if (oldestCleared && available > 0 && input.now.getTime() - oldestCleared.getTime() >= SMALL_BALANCE_30_DAY_MS) {
+    if (isWednesdayPayoutDay(input.now)) {
+      return {
+        availablePesewas: available,
+        eligiblePesewas: available,
+        carriedForwardPesewas: 0,
+        minimumThresholdPesewas: GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
+        accountClosed: false,
+        reason: "SMALL_BALANCE_30_DAY",
+      };
+    }
+  }
+
+  if (!isWednesdayPayoutDay(input.now)) {
+    return {
+      availablePesewas: available,
+      eligiblePesewas: 0,
+      carriedForwardPesewas: available,
+      minimumThresholdPesewas: GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
+      accountClosed: false,
+      reason: "NOT_PAYOUT_DAY",
+    };
+  }
+
+  return {
+    availablePesewas: available,
+    eligiblePesewas: 0,
+    carriedForwardPesewas: available,
+    minimumThresholdPesewas: GHANA_CEDI_MINIMUM_PAYOUT_PESEWAS,
+    accountClosed: false,
+    reason: "BELOW_THRESHOLD",
+  };
+}
+
+export function calculateRefundAndDispute(input: {
+  grossPesewas: number;
+  refundPesewas: number;
+  disputedHoldPesewas: number;
+}) {
+  const gross = requireSafePesewas(input.grossPesewas, "Gross amount");
+  const refund = requireSafePesewas(input.refundPesewas, "Refund amount");
+  const disputed = requireSafePesewas(input.disputedHoldPesewas, "Disputed hold");
+
+  if (refund > gross) throw new Error("Refund cannot exceed gross transaction amount.");
+  if (disputed > gross) throw new Error("Dispute hold cannot exceed gross transaction amount.");
+
+  const refundedNet = requireSafeSubtract(gross, refund, "Refunded transaction");
+  const postHoldAvailable = requireSafeSubtract(refundedNet, disputed, "Disputed transaction balance");
+
+  return {
+    grossPesewas: gross,
+    refundPesewas: refund,
+    disputedHoldPesewas: disputed,
+    refundedNetPesewas: refundedNet,
+    postHoldAvailablePesewas: postHoldAvailable,
+  };
+}
