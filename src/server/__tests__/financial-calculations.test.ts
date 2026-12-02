@@ -10,11 +10,13 @@ import {
   calculateFoodAllocation,
   calculateRefundAndDispute,
   calculateServiceCommission,
+  calculateEarningAllocationSummary,
   isWednesdayPayoutDay,
   rejectDuplicateEarningReferences,
   verifyRealEarningSource,
   requireSafeAdd,
   requireSafeSubtract,
+  verifyServiceCompletionEvidence,
   type EarningReference,
 } from "../../lib/financial-calculations";
 import { isPaymentsEnabled, isPayoutsEnabled } from "../feature-flags";
@@ -25,7 +27,7 @@ function earning(overrides: Partial<EarningReference> = {}): EarningReference {
     amountPesewas: 10_000,
     status: "CLEARED",
     clearedAt: "2026-12-02T10:00:00.000Z",
-    source: "PERSISTENT_BOOKING_TRIP",
+    source: "PERSISTENT_BOOKING",
     verified: true,
     ...overrides,
   };
@@ -89,6 +91,40 @@ describe("verified financial earning sources", () => {
       .toThrow("Duplicate earning reference");
   });
 
+  it("requires completed canonical booking ownership and verified provider clearance", () => {
+    const evidence = {
+      sourceType: "PERSISTENT_BOOKING" as const,
+      bookingReference: "booking-1",
+      bookingStatus: "COMPLETED" as const,
+      bookingStateVersion: 4,
+      completedAt: "2026-12-02T20:00:00.000Z",
+      operatorProfileId: "operator-1",
+      assignedOperatorProfileId: "operator-1",
+      providerReference: "provider-1",
+      providerSignatureValid: true,
+      providerStatus: "CLEARED" as const,
+      providerClearedAt: "2026-12-02T20:01:00.000Z",
+      requestFingerprint: "fingerprint-1",
+    };
+
+    expect(verifyServiceCompletionEvidence(evidence, {
+      operatorProfileId: "operator-1",
+      requestFingerprint: "fingerprint-1",
+    })).toBe(evidence);
+
+    expect(() => verifyServiceCompletionEvidence(evidence, {
+      operatorProfileId: "operator-2",
+      requestFingerprint: "fingerprint-1",
+    })).toThrow("operator assignment");
+    expect(() => verifyServiceCompletionEvidence({
+      ...evidence,
+      providerSignatureValid: false,
+    }, {
+      operatorProfileId: "operator-1",
+      requestFingerprint: "fingerprint-1",
+    })).toThrow("provider clearance");
+  });
+
   it("rejects pending, held and disputed amounts from available cleared earnings", () => {
     const now = new Date("2026-12-09T12:00:00.000Z");
     const result = calculatePayoutEligibility({
@@ -103,6 +139,46 @@ describe("verified financial earning sources", () => {
     });
     expect(result.availablePesewas).toBe(12_000);
     expect(result.eligiblePesewas).toBe(12_000);
+  });
+});
+
+describe("payout earning allocation integrity", () => {
+  it("counts reserved and settled allocations but restores released and reversed liabilities", () => {
+    const result = calculateEarningAllocationSummary({
+      earningAmountPesewas: 10_000,
+      allocations: [
+        { allocationId: "a1", payoutId: "p1", amountPesewas: 3_000, status: "RESERVED" },
+        { allocationId: "a2", payoutId: "p2", amountPesewas: 2_000, status: "SETTLED" },
+        { allocationId: "a3", payoutId: "p3", amountPesewas: 1_000, status: "RELEASED" },
+        { allocationId: "a4", payoutId: "p4", amountPesewas: 500, status: "REVERSED" },
+      ],
+    });
+
+    expect(result).toEqual({
+      earningAmountPesewas: 10_000,
+      deductedPesewas: 0,
+      reservedPesewas: 3_000,
+      settledPesewas: 2_000,
+      outstandingPesewas: 5_000,
+    });
+  });
+
+  it("rejects aggregate over-allocation and duplicate allocation records", () => {
+    expect(() => calculateEarningAllocationSummary({
+      earningAmountPesewas: 1_000,
+      heldPesewas: 200,
+      allocations: [
+        { allocationId: "a1", payoutId: "p1", amountPesewas: 900, status: "RESERVED" },
+      ],
+    })).toThrow("negative balance");
+
+    expect(() => calculateEarningAllocationSummary({
+      earningAmountPesewas: 2_000,
+      allocations: [
+        { allocationId: "duplicate", payoutId: "p1", amountPesewas: 500, status: "RESERVED" },
+        { allocationId: "duplicate", payoutId: "p2", amountPesewas: 500, status: "RESERVED" },
+      ],
+    })).toThrow("Duplicate payout allocation");
   });
 });
 

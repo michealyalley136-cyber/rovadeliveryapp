@@ -5,7 +5,7 @@ export const GHANA_SETTLEMENT_TIMEZONE = "UTC";
 
 export type FinancialService = "RIDE" | "TAXI" | "FOOD" | "DELIVERY";
 export type EarningStatus = "PENDING" | "CLEARED" | "HELD" | "DISPUTED";
-export type FinancialSource = "PERSISTENT_BOOKING_TRIP" | "TRIP_CONNECT_SIMULATION" | "MANUAL_TEST";
+export type FinancialSource = "PERSISTENT_BOOKING" | "TRIP_CONNECT_SIMULATION" | "MANUAL_TEST";
 
 export type CommissionRatesBasisPoints = Partial<Record<FinancialService, number>>;
 
@@ -53,6 +53,38 @@ export type GhanaWeek = {
   mondayStart: Date;
   sundayCutoff: Date;
   nextWednesday: Date;
+};
+
+export type VerifiedServiceCompletionEvidence = {
+  sourceType: "PERSISTENT_BOOKING";
+  bookingReference: string;
+  bookingStatus: "COMPLETED";
+  bookingStateVersion: number;
+  completedAt: string;
+  operatorProfileId: string;
+  assignedOperatorProfileId: string;
+  providerReference: string;
+  providerSignatureValid: boolean;
+  providerStatus: "CLEARED";
+  providerClearedAt: string;
+  requestFingerprint: string;
+};
+
+export type PayoutAllocationStatus = "RESERVED" | "SETTLED" | "RELEASED" | "REVERSED";
+
+export type PayoutEarningAllocation = {
+  allocationId: string;
+  payoutId: string;
+  amountPesewas: number;
+  status: PayoutAllocationStatus;
+};
+
+export type EarningAllocationSummary = {
+  earningAmountPesewas: number;
+  deductedPesewas: number;
+  reservedPesewas: number;
+  settledPesewas: number;
+  outstandingPesewas: number;
 };
 
 function requireSafePesewas(value: number, label: string) {
@@ -117,7 +149,7 @@ export function verifyRealEarningSource(earning: EarningReference) {
   if (earning.source === "MANUAL_TEST") {
     throw new Error("Manual test earnings cannot create real payable earnings.");
   }
-  if (!earning.verified) throw new Error("Financial earnings require a verified persistent booking/trip source.");
+  if (!earning.verified) throw new Error("Financial earnings require a verified persistent booking source.");
   if (earning.status !== "CLEARED" || !earning.clearedAt) {
     throw new Error("Financial earnings require a cleared transaction.");
   }
@@ -135,6 +167,87 @@ export function rejectDuplicateEarningReferences(entries: ReadonlyArray<EarningR
     seen.add(entry.earningReference);
   }
   return entries;
+}
+
+export function verifyServiceCompletionEvidence(
+  evidence: VerifiedServiceCompletionEvidence,
+  expected: {
+    operatorProfileId: string;
+    requestFingerprint: string;
+  },
+) {
+  if (evidence.sourceType !== "PERSISTENT_BOOKING") {
+    throw new Error("Only canonical persistent bookings can create real payable earnings.");
+  }
+  if (!evidence.bookingReference.trim()) throw new Error("Booking reference is required.");
+  if (evidence.bookingStatus !== "COMPLETED") {
+    throw new Error("Financial earnings require a completed persistent booking.");
+  }
+  if (!Number.isSafeInteger(evidence.bookingStateVersion) || evidence.bookingStateVersion < 0) {
+    throw new Error("Booking state version must be a safe non-negative integer.");
+  }
+  if (!Number.isFinite(new Date(evidence.completedAt).getTime())) {
+    throw new Error("Service completion timestamp is invalid.");
+  }
+  if (
+    evidence.operatorProfileId !== evidence.assignedOperatorProfileId
+    || evidence.operatorProfileId !== expected.operatorProfileId
+  ) {
+    throw new Error("Earning owner must match the verified booking operator assignment.");
+  }
+  if (evidence.requestFingerprint !== expected.requestFingerprint) {
+    throw new Error("Verified service evidence does not match the earning request fingerprint.");
+  }
+  if (
+    evidence.providerStatus !== "CLEARED"
+    || !evidence.providerSignatureValid
+    || !evidence.providerReference.trim()
+    || !Number.isFinite(new Date(evidence.providerClearedAt).getTime())
+  ) {
+    throw new Error("Financial earnings require signature-verified provider clearance.");
+  }
+  return evidence;
+}
+
+export function calculateEarningAllocationSummary(input: {
+  earningAmountPesewas: number;
+  adjustmentPesewas?: number;
+  heldPesewas?: number;
+  allocations: ReadonlyArray<PayoutEarningAllocation>;
+}): EarningAllocationSummary {
+  const earningAmount = requireSafePesewas(input.earningAmountPesewas, "Earning amount");
+  const adjustment = requireSafePesewas(input.adjustmentPesewas ?? 0, "Earning adjustment");
+  const held = requireSafePesewas(input.heldPesewas ?? 0, "Earning hold");
+  const deducted = requireSafeAdd(adjustment, held, "Earning deductions");
+  const allocationIds = new Set<string>();
+  let reserved = 0;
+  let settled = 0;
+
+  for (const allocation of input.allocations) {
+    if (!allocation.allocationId.trim() || !allocation.payoutId.trim()) {
+      throw new Error("Payout allocation identifiers are required.");
+    }
+    if (allocationIds.has(allocation.allocationId)) {
+      throw new Error(`Duplicate payout allocation: ${allocation.allocationId}`);
+    }
+    allocationIds.add(allocation.allocationId);
+    const amount = requireSafePesewas(allocation.amountPesewas, "Payout allocation");
+
+    if (allocation.status === "RESERVED") {
+      reserved = requireSafeAdd(reserved, amount, "Reserved payout allocations");
+    } else if (allocation.status === "SETTLED") {
+      settled = requireSafeAdd(settled, amount, "Settled payout allocations");
+    }
+  }
+
+  const unavailable = requireSafeAdd(deducted, requireSafeAdd(reserved, settled), "Allocated earning");
+  return {
+    earningAmountPesewas: earningAmount,
+    deductedPesewas: deducted,
+    reservedPesewas: reserved,
+    settledPesewas: settled,
+    outstandingPesewas: requireSafeSubtract(earningAmount, unavailable, "Outstanding earning allocation"),
+  };
 }
 
 export function calculateGhanaWeek(now: Date): GhanaWeek {
