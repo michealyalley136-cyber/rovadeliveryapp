@@ -174,6 +174,7 @@ export function calculatePayoutEligibility(input: PayoutEligibilityInput): Payou
   if (!Number.isFinite(cutoff.getTime())) throw new Error("Settlement cutoff timestamp is invalid.");
 
   const outstanding: Array<{ amount: number; clearedAt: Date }> = [];
+  let perEarningSettledPesewas = 0;
 
   for (const earning of input.earnings) {
     if (earning.status !== "CLEARED") continue;
@@ -193,6 +194,11 @@ export function calculatePayoutEligibility(input: PayoutEligibilityInput): Payou
     const held = requireSafePesewas(earning.heldPesewas ?? 0, "Earning hold");
     const deductions = requireSafeAdd(settled, requireSafeAdd(adjustment, held, "Per-earning deductions"), "Per-earning settlement deductions");
     const remaining = requireSafeSubtract(amount, deductions, "Outstanding earning");
+    perEarningSettledPesewas = requireSafeAdd(
+      perEarningSettledPesewas,
+      settled,
+      "Per-earning settled amount",
+    );
 
     if (remaining > 0) {
       const clearedAt = new Date(earning.clearedAt);
@@ -203,7 +209,7 @@ export function calculatePayoutEligibility(input: PayoutEligibilityInput): Payou
 
   outstanding.sort((left, right) => left.clearedAt.getTime() - right.clearedAt.getTime());
 
-  const remainingPaidOut = globalPaidOut;
+  const remainingPaidOut = Math.max(globalPaidOut - perEarningSettledPesewas, 0);
   const remainingGlobalAdjustments = globalAdjustments;
   const remainingGlobalHeld = globalHeld;
 
@@ -252,7 +258,11 @@ export function calculatePayoutEligibility(input: PayoutEligibilityInput): Payou
     };
   }
 
-  if (oldestCleared && available > 0 && cutoff.getTime() - oldestCleared.getTime() >= SMALL_BALANCE_30_DAY_MS) {
+  if (
+    oldestCleared
+    && available > 0
+    && input.now.getTime() - oldestCleared.getTime() >= SMALL_BALANCE_30_DAY_MS
+  ) {
     if (isWednesdayPayoutDay(input.now)) {
       return {
         availablePesewas: available,
@@ -309,12 +319,17 @@ export function calculateFoodAllocation(input: FoodAllocationInput): FoodAllocat
   const deliveryPartner = requireSafePesewas(input.deliveryPartnerPesewas, "Delivery partner allocation");
   const rovaCommission = requireSafePesewas(input.rovaCommissionPesewas, "ROVA commission allocation");
   const processingFee = requireSafePesewas(input.rovaProcessingFeePesewas ?? 0, "ROVA processing fee");
+  if (processingFee > gross) throw new Error("ROVA processing fee cannot exceed the gross food collection.");
   const allocated = requireSafeAdd(
-    requireSafeAdd(restaurant, deliveryPartner, "Food party allocation"),
-    requireSafeAdd(rovaCommission, processingFee, "ROVA food allocation"),
+    restaurant,
+    requireSafeAdd(deliveryPartner, rovaCommission, "Food party and commission allocation"),
     "Food total allocation",
   );
-  if (allocated !== gross) throw new Error("Food allocations must reconcile exactly with the gross collection.");
+  if (allocated !== gross) {
+    throw new Error(
+      "Food partner and commission allocations must reconcile exactly with the gross collection before ROVA processing expenses.",
+    );
+  }
   return {
     grossPesewas: gross,
     restaurantPesewas: restaurant,
